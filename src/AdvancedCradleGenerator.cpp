@@ -276,7 +276,7 @@ static TopoDS_Shape advCut(const TopoDS_Shape& A, const TopoDS_Shape& B,
 //   - ring_height = min(part_height, JIG_HEIGHT) — no wasted height above the part.
 //   - 5 mm fillet on the 4 outer vertical corners of the square footprint.
 // ===========================================================================
-float AdvancedCradleGenerator::createJig(float bay_size, int bay_index)
+float AdvancedCradleGenerator::createJig(float bay_size, int bay_index, const std::string& output_dir)
 {
     RCLCPP_INFO(logger(), "AdvancedCradleGenerator: %s  bay=%g #%d",
                 name_.c_str(), static_cast<double>(bay_size), bay_index);
@@ -423,7 +423,7 @@ float AdvancedCradleGenerator::createJig(float bay_size, int bay_index)
     }
 
     std::stringstream ss;
-    ss << OUTPUT_DIR << "jig_" << name_ << "_size_" << bay_size
+    ss << output_dir << "jig_" << name_ << "_size_" << bay_size
        << "_index_" << bay_index << ".stl";
     StlAPI_Writer writer;
     writer.Write(jig, ss.str().c_str());

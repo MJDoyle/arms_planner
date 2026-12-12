@@ -17,13 +17,18 @@ std::shared_ptr<MeshAsset> tessellate(const TopoDS_Shape& shape, double deflecti
     auto asset = std::make_shared<MeshAsset>();
     asset->linear_deflection_mm = deflection_mm;
 
-    // Compute bbox centroid (same convention as ShapeSetCentroid / assembler_node cache).
-    const gp_Pnt centroid = ShapeCentroid(shape);
-
     // Tessellate in-place on a copy so we don't perturb any existing mesh stored
     // on the caller's shape (e.g. if a finer mesh was applied by JigGenerator later).
     BRepMesh_IncrementalMesh mesher(shape, deflection_mm);
     mesher.Perform();
+
+    // Bbox centroid (same convention as ShapeSetCentroid / assembler_node cache),
+    // taken after meshing: OCCT's bounding box uses the triangulation once there
+    // is one, and the looser exact geometry before.  Every later ShapeCentroid
+    // call sees the meshed shape, so measuring before would offset this mesh
+    // from the poses it is drawn and collision-checked at (by 0.5 mm on a
+    // curved part).
+    const gp_Pnt centroid = ShapeCentroid(shape);
 
     for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More(); exp.Next()) {
         const TopoDS_Face& face = TopoDS::Face(exp.Current());

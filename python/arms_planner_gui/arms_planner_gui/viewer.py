@@ -54,13 +54,42 @@ _BACKGROUND_MODELS_FILE = _REPO_ROOT / "config" / "background_models.txt"
 _TOOL_MODEL_DIR = _REPO_ROOT / "models" / "tools"
 
 
-def _plan_common_args(jig_clearance_mm: float) -> list[str]:
+def _plan_common_args(jig_clearance_mm: float, jig_method: str | None = None,
+                      fence_coverage: float | None = None) -> list[str]:
     """Planner flags shared by a fresh plan and a regeneration from edits."""
     args = _tool_model_args()
     cfg = _REPO_ROOT / "config"
     if cfg.exists():
         args += ["--slicer-config-dir", str(cfg) + "/"]
+    if jig_method:
+        args += ["--jig-method", jig_method]
+    if fence_coverage is not None:
+        args += ["--fence-coverage", f"{fence_coverage:g}"]
     return args + ["--jig-clearance", f"{jig_clearance_mm:g}", "--trace-dfs"]
+
+
+# Used only if the planner cannot be asked for its list, so the viewer still opens.
+_FALLBACK_JIG_METHODS = [("cradle", "Cradle (convex hull pocket)", "")]
+
+
+def _list_jig_methods() -> list[tuple[str, str, str]]:
+    """(key, label, description) for every jig method the planner offers.
+
+    Asked of the planner itself, so a method added on the C++ side shows up in
+    the dropdown without touching the viewer.
+    """
+    try:
+        out = subprocess.run(["arms-plan", "--list-jig-methods"], capture_output=True,
+                             text=True, timeout=10, check=True).stdout
+    except Exception as e:
+        print(f"[viewer] WARNING: could not list jig methods: {e}", file=sys.stderr)
+        return list(_FALLBACK_JIG_METHODS)
+    methods = []
+    for line in out.splitlines():
+        cols = line.split("\t")
+        if len(cols) >= 2 and cols[0]:
+            methods.append((cols[0], cols[1], cols[2] if len(cols) > 2 else ""))
+    return methods or list(_FALLBACK_JIG_METHODS)
 
 
 def _tool_model_args() -> list[str]:
@@ -143,6 +172,32 @@ _GRASP_CHOSEN_RADIUS = 5e-3
 # The gripper jaws, in the same steel tone as the nozzle so both read as tooling.
 _JAW_COLOUR = (122, 138, 158)
 
+# Simplified grasp geometry: only the part of the tool that touches the part —
+# a cylinder for the vacuum nozzle, two plates for the parallel gripper.
+_SIMPLE_GRASP_COLOUR = (144, 238, 144)     # light green
+# The cylinder the planner collision-checks the nozzle as (VacuumGraspGenerator):
+# 4.2 mm radius, 20 mm tall, centred on the recorded grasp point.
+_SIMPLE_NOZZLE_RADIUS_MM = 4.2
+_SIMPLE_NOZZLE_HEIGHT_MM = 20.0
+
+
+def _cylinder_mesh(radius: float, z0: float, z1: float,
+                   segments: int = 32) -> tuple[np.ndarray, np.ndarray]:
+    """Closed cylinder about +z as (vertices, triangles)."""
+    a = np.linspace(0.0, 2.0 * np.pi, segments, endpoint=False)
+    ring = np.stack([radius * np.cos(a), radius * np.sin(a)], axis=1)
+    bottom = np.column_stack([ring, np.full(segments, z0)])
+    top    = np.column_stack([ring, np.full(segments, z1)])
+    v = np.vstack([bottom, top, [[0.0, 0.0, z0], [0.0, 0.0, z1]]]).astype(np.float32)
+    cb, ct = 2 * segments, 2 * segments + 1
+    tris = []
+    for i in range(segments):
+        j = (i + 1) % segments
+        tris += [[i, j, segments + j], [i, segments + j, segments + i],   # side
+                 [cb, j, i],                                              # bottom
+                 [ct, segments + i, segments + j]]                        # top
+    return v, np.array(tris, dtype=np.uint32)
+
 
 def _box_mesh(lo: tuple[float, float, float],
               hi: tuple[float, float, float]) -> tuple[np.ndarray, np.ndarray]:
@@ -176,6 +231,9 @@ _HIDE_WHEN_UNASSEMBLED: set[str] = {"screw"}
 # assembled they show where they will be *printed* — useful occasionally, but
 # noise most of the time, hence off by default.
 _OPTIONAL_WHEN_UNASSEMBLED: set[str] = {"internal"}
+
+# Part types that wait in a jig before they are assembled.
+_JIG_PART_TYPES: set[str] = {"external"}
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +390,8 @@ class _ViewerState:
         self.show_candidates = False
         self.show_chosen     = True
         self.show_unassembled_printed = False
+        # Draw grasps as plain light-green primitives instead of the tool models.
+        self.simple_grasps   = False
 
         # ---- edit mode ----
         # A grasp is held as an offset in the part's own frame.  The pick and the
@@ -351,6 +411,7 @@ class _ViewerState:
         self.edit_focus:   int | None             = None
         self.on_edit_changed = None                      # set by the app
         self.show_jigs     = True
+        self.show_jig_parts = True     # parts sitting in their jigs
         self.show_background = True
 
         # A caller-supplied origin is held fixed for the whole session so that
@@ -512,6 +573,35 @@ class _ViewerState:
             )
             self.part_handles[part.part_id] = handle
 
+    def _simple_nozzle(self, name: str, world_mm: tuple):
+        """The vacuum nozzle as the cylinder the planner checks, centred on the grasp."""
+        h = 0.5 * _SIMPLE_NOZZLE_HEIGHT_MM
+        v, t = _cylinder_mesh(_SIMPLE_NOZZLE_RADIUS_MM, -h, h)
+        return self.server.scene.add_mesh_simple(
+            name=name, vertices=(v * MM).astype(np.float32), faces=t,
+            flat_shading=True, color=_SIMPLE_GRASP_COLOUR, opacity=None,
+            side="double", position=self._p(*world_mm))
+
+    def reload_grasps(self) -> None:
+        """Redraw every grasp, e.g. after switching between tool models and the
+        simplified geometry."""
+        for group in ("failed", "candidate", "chosen"):
+            handles = getattr(self, f"grasp_handles_{group}")
+            for h in handles:
+                try:
+                    h.remove()
+                except Exception:
+                    pass
+            handles.clear()
+        self.grasp_records = []
+        self.jaw_records = []
+        self.load_grasps()
+        self.load_jaws()
+        if self.doc.stages:
+            self.apply_stage(self.current_stage)
+        self._apply_grasp_visibility()
+        self.rebuild_edit_scene()
+
     def load_grasps(self) -> None:
         # Grasp x/y/z are world-frame positions computed with every part at
         # its *assembled* pose (debugGrasps() sets the full target assembly
@@ -533,7 +623,11 @@ class _ViewerState:
         for g in self.doc.grasps:
             pos = self._p(g.x_mm, g.y_mm, g.z_mm)
 
-            if g.chosen and self.doc.tools.get("vacuum") is not None:
+            if g.chosen and self.simple_grasps:
+                handle = self._simple_nozzle(f"grasps/chosen/simple_{id(g)}",
+                                             (g.x_mm, g.y_mm, g.z_mm))
+                group = "chosen"
+            elif g.chosen and self.doc.tools.get("vacuum") is not None:
                 # Real tool model, placed by its own tip.
                 tv = self.doc.tools["vacuum"]
                 for h in self._draw_tool(f"grasps/chosen/tool_{id(g)}", "vacuum",
@@ -697,8 +791,9 @@ class _ViewerState:
         the grasp angle, which is the gripper's only rotational freedom.  They join
         the chosen-grasp group so the same toggle shows jaws and nozzles together.
         """
+        jaw_colour = _SIMPLE_GRASP_COLOUR if self.simple_grasps else _JAW_COLOUR
         for g in self.doc.ppg_grasps:
-            tool = self.doc.tools.get("gripper")
+            tool = None if self.simple_grasps else self.doc.tools.get("gripper")
             if tool is not None:
                 # The model lines up on the jaw underside, not the tool's lowest
                 # point, so back off by where its jaws start.
@@ -734,7 +829,7 @@ class _ViewerState:
                     vertices=(v * MM).astype(np.float32),
                     faces=t,
                     flat_shading=True,
-                    color=_JAW_COLOUR,
+                    color=jaw_colour,
                     opacity=None,
                     side="double",
                     position=pos,
@@ -755,7 +850,9 @@ class _ViewerState:
         tool = self.edit_tools.get(part_id, "vacuum")
         pos  = self._p(*world_mm)
 
-        tm = self.doc.tools.get("gripper" if tool == "gripper" else "vacuum")
+        tm = (None if self.simple_grasps
+              else self.doc.tools.get("gripper" if tool == "gripper" else "vacuum"))
+        jaw_colour = _SIMPLE_GRASP_COLOUR if self.simple_grasps else _JAW_COLOUR
         if tm is not None:
             if tool == "gripper":
                 width = self.edit_widths.get(part_id) or self.nominal_width(part_id)
@@ -786,8 +883,10 @@ class _ViewerState:
                 made.append(self.server.scene.add_mesh_simple(
                     name=f"{name}_jaw{'p' if side > 0 else 'm'}",
                     vertices=(v * MM).astype(np.float32), faces=t,
-                    flat_shading=True, color=_JAW_COLOUR, opacity=None,
+                    flat_shading=True, color=jaw_colour, opacity=None,
                     side="double", position=pos, wxyz=wxyz))
+        elif self.simple_grasps:
+            made.append(self._simple_nozzle(f"{name}_nozzle", world_mm))
         else:
             try:
                 verts, tris = self.doc.nozzle_vertices_triangles()
@@ -957,14 +1056,19 @@ class _ViewerState:
     # ---- stage update ----
 
     def apply_stage(self, stage_idx: int) -> None:
-        if not self.doc.stages:
-            return
-        stage_idx = max(0, min(stage_idx, self.n_stages - 1))
-        self.current_stage = stage_idx
-        stage = self.doc.stages[stage_idx]
-        assembled   = set(stage.assembled_part_ids)
-        unassembled = set(stage.unassembled_part_ids)
-        part_map    = {p.part_id: p for p in self.doc.parts}
+        part_map = {p.part_id: p for p in self.doc.parts}
+        if self.doc.stages:
+            stage_idx = max(0, min(stage_idx, self.n_stages - 1))
+            self.current_stage = stage_idx
+            stage = self.doc.stages[stage_idx]
+            assembled   = set(stage.assembled_part_ids)
+            unassembled = set(stage.unassembled_part_ids)
+        else:
+            # A jigs-only run has no assembly sequence: every part is where it
+            # starts, which for a bought-in part is its jig.
+            self.current_stage = 0
+            assembled   = set()
+            unassembled = set(part_map)
 
         for part_id, handle in self.part_handles.items():
             cb = self.part_checkboxes.get(part_id)
@@ -988,6 +1092,9 @@ class _ViewerState:
                     continue
                 if (part.type in _OPTIONAL_WHEN_UNASSEMBLED
                         and not self.show_unassembled_printed):
+                    handle.visible = False
+                    continue
+                if part.type in _JIG_PART_TYPES and not self.show_jig_parts:
                     handle.visible = False
                     continue
                 handle.position = self._p(
@@ -1221,6 +1328,10 @@ class ARMSPlannerApp:
     def _arms_dir(self, step_path: Path) -> Path:
         return self.step_dir / "arms_output" / step_path.stem
 
+    def _jigs_only_dir(self, step_path: Path) -> Path:
+        # Kept apart from the full plan so generating jigs never overwrites it.
+        return self._arms_dir(step_path) / "jigs_only"
+
     def _current_step_path(self) -> Path | None:
         if not self._step_files():
             return None
@@ -1275,14 +1386,34 @@ class ARMSPlannerApp:
             self._show_failed_cb = self.server.gui.add_checkbox(
                 "Show failed candidates", initial_value=False
             )
+            # Just the contact geometry — a cylinder for the vacuum nozzle and two
+            # plates for the gripper — instead of the full tool models.
+            self._simple_grasps_cb = self.server.gui.add_checkbox(
+                "Simplified grasp geometry", initial_value=False
+            )
+        self._jig_methods = _list_jig_methods()
         with self.server.gui.add_folder("Jigs", expand_by_default=False):
+            self._jig_method_dd = self.server.gui.add_dropdown(
+                "Jig method", options=tuple(label for _, label, _ in self._jig_methods),
+                initial_value=self._jig_methods[0][1],
+            )
+            self._jig_method_md = self.server.gui.add_markdown("")
+            self._btn_jigs_only = self.server.gui.add_button("Generate jigs only")
             self._show_jigs_cb = self.server.gui.add_checkbox(
                 "Show jigs", initial_value=True
+            )
+            self._show_jig_parts_cb = self.server.gui.add_checkbox(
+                "Show parts in jigs", initial_value=True
             )
             # Applied on the next plan — the pockets are cut by the planner, so
             # changing this only takes effect when jigs are regenerated.
             self._jig_clearance = self.server.gui.add_number(
                 "Pocket clearance (mm)", 0.2, min=0.0, step=0.05
+            )
+            # How much of the fence a sparse-fence method keeps: 1 is a
+            # continuous fence, lower values leave longer gaps between segments.
+            self._fence_coverage = self.server.gui.add_slider(
+                "Fence coverage", min=0.1, max=1.0, step=0.05, initial_value=0.5
             )
         with self.server.gui.add_folder("Search", expand_by_default=False):
             # Shown in the panel itself, which is convenient but narrow.  The
@@ -1357,6 +1488,29 @@ class ARMSPlannerApp:
         for _cb in (self._show_chosen_cb, self._show_candidates_cb, self._show_failed_cb):
             _cb.on_update(lambda _: _sync_grasp_visibility())
 
+        @self._simple_grasps_cb.on_update
+        def _(_: viser.GuiEvent) -> None:
+            state = self._viewer_state
+            if state is None:
+                return
+            state.simple_grasps = bool(self._simple_grasps_cb.value)
+            state.reload_grasps()
+
+        @self._jig_method_dd.on_update
+        def _(_: viser.GuiEvent) -> None:
+            self._refresh_jig_method_note()
+
+        @self._btn_jigs_only.on_click
+        def _(_: viser.GuiEvent) -> None:
+            threading.Thread(target=self._do_plan, kwargs={"jigs_only": True},
+                             daemon=True).start()
+
+        @self._show_jig_parts_cb.on_update
+        def _(_: viser.GuiEvent) -> None:
+            if self._viewer_state:
+                self._viewer_state.show_jig_parts = bool(self._show_jig_parts_cb.value)
+                self._viewer_state.apply_stage(self._viewer_state.current_stage)
+
         @self._show_jigs_cb.on_update
         def _(_: viser.GuiEvent) -> None:
             if self._viewer_state:
@@ -1413,7 +1567,23 @@ class ARMSPlannerApp:
         def _(client: viser.ClientHandle) -> None:
             self._apply_default_camera(client)
 
+        self._refresh_jig_method_note()
         self._refresh_status()
+
+    def _selected_jig_method(self) -> str:
+        label = str(self._jig_method_dd.value)
+        return next((k for k, l, _ in self._jig_methods if l == label),
+                    self._jig_methods[0][0])
+
+    def _jig_method_label(self, key: str) -> str:
+        return next((l for k, l, _ in self._jig_methods if k == key), key)
+
+    def _refresh_jig_method_note(self) -> None:
+        key = self._selected_jig_method()
+        desc = next((d for k, _, d in self._jig_methods if k == key), "")
+        self._jig_method_md.content = f"_{desc}_" if desc else ""
+        # Only sparse-fence methods use the coverage setting.
+        self._fence_coverage.disabled = "sparse" not in key
 
     def _apply_default_camera(self, client: viser.ClientHandle | None = None) -> None:
         """Point a client's camera at the assembly.
@@ -1678,7 +1848,8 @@ class ARMSPlannerApp:
             "--output",           str(out_arms),
             "--output-dir",       str(out_dir) + "/",
             "--grasp-overrides",  str(overrides_path),
-        ] + _plan_common_args(float(self._jig_clearance.value))
+        ] + _plan_common_args(float(self._jig_clearance.value), self._selected_jig_method(),
+                              float(self._fence_coverage.value))
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, bufsize=1, cwd=str(self.step_dir))
@@ -1769,7 +1940,13 @@ class ARMSPlannerApp:
 
     # ---- planning subprocess ----
 
-    def _do_plan(self) -> None:
+    def _do_plan(self, jigs_only: bool = False) -> None:
+        """Run the planner and load what it produces.
+
+        With `jigs_only`, the planner makes the jigs and nothing else — no
+        grasps, assembly search, slicing or g-code — and writes to a separate
+        folder so the full plan is left alone.
+        """
         if self._planning:
             return
         sp = self._current_step_path()
@@ -1784,18 +1961,28 @@ class ARMSPlannerApp:
         self._refresh_history_display()
         self._search.reset()
 
-        arms_dir  = self._arms_dir(sp)
-        arms_path = self._arms_path(sp)
+        method = self._selected_jig_method()
+        if jigs_only:
+            arms_dir  = self._jigs_only_dir(sp)
+            arms_path = arms_dir / f"{sp.stem}.arms"
+            self._status_md.content = (
+                f"⏳ Generating jigs for **{sp.stem}** "
+                f"({self._jig_method_label(method)})…")
+        else:
+            arms_dir  = self._arms_dir(sp)
+            arms_path = self._arms_path(sp)
+            self._status_md.content = f"⏳ Planning **{sp.stem}**…"
         arms_dir.mkdir(parents=True, exist_ok=True)
-
-        self._status_md.content = f"⏳ Planning **{sp.stem}**…"
 
         cmd = [
             "arms-plan",
             "--input",      str(sp),
             "--output",     str(arms_path),
             "--output-dir", str(arms_dir) + "/",
-        ] + _plan_common_args(float(self._jig_clearance.value))
+        ] + _plan_common_args(float(self._jig_clearance.value), method,
+                              float(self._fence_coverage.value))
+        if jigs_only:
+            cmd += ["--no-path", "--no-grasps"]
 
         try:
             proc = subprocess.Popen(
@@ -1831,7 +2018,8 @@ class ARMSPlannerApp:
                 )
                 return
 
-            self._status_md.content = "✅ Planning complete — loading scene…"
+            self._status_md.content = ("✅ Jigs generated — loading scene…" if jigs_only
+                                       else "✅ Planning complete — loading scene…")
             self._load_scene(arms_path, arms_dir)
 
         except FileNotFoundError:
@@ -1901,6 +2089,7 @@ class ARMSPlannerApp:
             self._scene_origin = state.origin
         self._viewer_state = state
 
+        state.simple_grasps = bool(self._simple_grasps_cb.value)
         state.load_meshes()
         state.load_grasps()
         state.load_jigs(str(arms_dir))
@@ -1932,6 +2121,7 @@ class ARMSPlannerApp:
         state.show_candidates = bool(self._show_candidates_cb.value)
         state.show_failed     = bool(self._show_failed_cb.value)
         state.show_jigs     = bool(self._show_jigs_cb.value)
+        state.show_jig_parts = bool(self._show_jig_parts_cb.value)
 
         # A new scene invalidates the previous edit session.
         self._clear_edit_gui()
@@ -1946,10 +2136,17 @@ class ARMSPlannerApp:
         state._apply_jig_visibility()
 
         stem = arms_path.stem
-        self._status_md.content = (
-            f"✅ **{stem}** — {len(doc.parts)} parts, "
-            f"{len(doc.stages)} stages, {len(doc.jigs)} jigs"
-        )
+        method = (f" ({self._jig_method_label(doc.jig_method)})"
+                  if doc.jig_method else "")
+        if doc.stages:
+            self._status_md.content = (
+                f"✅ **{stem}** — {len(doc.parts)} parts, "
+                f"{len(doc.stages)} stages, {len(doc.jigs)} jigs{method}"
+            )
+        else:
+            self._status_md.content = (
+                f"✅ **{stem}** — jigs only: {len(doc.jigs)} jigs{method}"
+            )
 
     # ---- scene-specific GUI ----
 
@@ -1963,6 +2160,11 @@ class ARMSPlannerApp:
         self._stage_children.clear()
 
         n = len(doc.stages)
+        if n == 0:
+            with self._stage_folder:
+                self._stage_children = [self.server.gui.add_markdown(
+                    "_No assembly sequence: parts are shown where they start._")]
+            return
 
         with self._stage_folder:
             slider    = self.server.gui.add_slider(

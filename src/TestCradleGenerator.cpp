@@ -128,7 +128,7 @@ static TopoDS_Shape tCut(const TopoDS_Shape& A, const TopoDS_Shape& B, double fu
 // ===========================================================================
 // TestCradleGenerator::createJig
 // ===========================================================================
-float TestCradleGenerator::createJig(float bay_size, int bay_index)
+float TestCradleGenerator::createJig(float bay_size, int bay_index, const std::string& output_dir)
 {
     RCLCPP_INFO(logger(), "TestCradleGenerator: %s  bay=%g #%d",
                 name_.c_str(), (double)bay_size, bay_index);
@@ -320,7 +320,7 @@ float TestCradleGenerator::createJig(float bay_size, int bay_index)
     BRepMesh_IncrementalMesh(jig, 0.01).Perform();
 
     std::stringstream ss;
-    ss << OUTPUT_DIR << "jig_" << name_ << "_size_" << bay_size
+    ss << output_dir << "jig_" << name_ << "_size_" << bay_size
        << "_index_" << bay_index << ".stl";
     StlAPI_Writer().Write(jig, ss.str().c_str());
 

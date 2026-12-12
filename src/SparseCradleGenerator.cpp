@@ -93,7 +93,7 @@ static TopoDS_Shape scgFuse(const TopoDS_Shape& A, const TopoDS_Shape& B, double
 // ===========================================================================
 // SparseCradleGenerator::createJig
 // ===========================================================================
-float SparseCradleGenerator::createJig(float bay_size, int bay_index)
+float SparseCradleGenerator::createJig(float bay_size, int bay_index, const std::string& output_dir)
 {
     RCLCPP_INFO(logger(), "SparseCradleGenerator: %s  bay=%g #%d",
                 name_.c_str(), (double)bay_size, bay_index);
@@ -197,7 +197,7 @@ float SparseCradleGenerator::createJig(float bay_size, int bay_index)
     BRepMesh_IncrementalMesh(jig, 0.01).Perform();
 
     std::stringstream ss;
-    ss << OUTPUT_DIR << "jig_" << name_ << "_size_" << bay_size
+    ss << output_dir << "jig_" << name_ << "_size_" << bay_size
        << "_index_" << bay_index << ".stl";
     StlAPI_Writer().Write(jig, ss.str().c_str());
 

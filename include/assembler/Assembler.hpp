@@ -79,6 +79,11 @@ public:
     void setGeneratePath(bool v) { generate_path_ = v; }
     void setCollisionVolumeThreshold(double v) { collision_volume_threshold_ = v; }
     void setCradleScalingDistance(float v) { cradle_scaling_distance_ = v; }
+    // Fraction of the fence kept by sparse-fence jig methods (0..1).
+    void setFenceCoverage(double v) { fence_coverage_ = v; }
+    // Which entry of jigMethods() (JigMethods.hpp) builds the jigs.
+    void setJigMethod(const std::string& key) { jig_method_ = key; }
+    const std::string& jigMethod() const { return jig_method_; }
 
     // 0 disables splitting entirely.
     void setMaxSplits(int v) { max_splits_ = v; }
@@ -260,9 +265,11 @@ private:
 
     bool generate_grasps_ = true;
     bool generate_jigs_ = true;
+    std::string jig_method_ = "cradle";
     bool generate_path_ = true;
     double collision_volume_threshold_ = 0.0;
     float cradle_scaling_distance_ = 0.2f;
+    double fence_coverage_ = 0.5;
 
     // Maximum number of printed-part splits the search may use.  Splits are a
     // fallback for dead-end states; a piece produced by one may itself be split

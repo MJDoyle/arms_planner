@@ -28,6 +28,8 @@ add_library(arms_planner_core_lib STATIC
   src/GCodeGenerator.cpp
   src/JigGenerator.cpp
   src/SparseJigGenerator.cpp
+  src/JigMethods.cpp
+  src/TerrainJig.cpp
   src/PPGGraspGenerator.cpp
   src/VacuumGraspGenerator.cpp
   src/RaftGenerator.cpp

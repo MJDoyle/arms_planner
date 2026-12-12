@@ -243,6 +243,10 @@ class SceneDocument:
     # Baked end-effector models, keyed "vacuum" / "gripper".
     tools: dict = field(default_factory=dict)
 
+    # Key of the jig method the planner used (see `arms-plan --list-jig-methods`).
+    # Empty when jigs were not generated, or for files written before it existed.
+    jig_method: str = ""
+
     # Set when loaded from a file; None if constructed programmatically.
     arms_path: Optional[str] = field(default=None, compare=False)
 
@@ -366,6 +370,7 @@ class SceneDocument:
             ppg_grasps=ppg_grasps,
             grasp_overrides=overrides,
             tools=tools,
+            jig_method=data.get("jig_method", ""),
             arms_path=arms_path,
         )
 

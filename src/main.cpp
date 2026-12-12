@@ -1,6 +1,7 @@
 #include "assembler/Assembler.hpp"
 #include "assembler/Assembly.hpp"
 #include "assembler/GlbWriter.hpp"
+#include "assembler/JigMethods.hpp"
 #include "assembler/Logger.hpp"
 #include "assembler/ModelLoader.hpp"
 #include "assembler/Part.hpp"
@@ -742,6 +743,12 @@ static void print_usage(const char* argv0)
         << "                             (pose in mm + quaternion; same format as the\n"
         << "                              ROS2 background_models parameter).\n"
         << "                             May be repeated for multiple meshes.\n"
+        << "  --jig-method <key>         How jigs are built (default: "
+                                         << defaultJigMethodKey() << ").\n"
+        << "  --list-jig-methods         Print the jig methods, one per line as\n"
+        << "                             key<TAB>label<TAB>description, and exit\n"
+        << "  --fence-coverage <0..1>    Fraction of the fence kept by sparse-fence jig\n"
+        << "                             methods (default 0.5; 1 is a continuous fence)\n"
         << "  --jig-clearance <mm>       Running clearance in a jig pocket (default 0.2).\n"
         << "                             The part's convex hull is grown by this much\n"
         << "                             across its largest horizontal dimension before\n"
@@ -785,6 +792,8 @@ int main(int argc, char* argv[])
     std::vector<BackgroundEntry> background_entries;
     int    max_splits    = 2;
     double jig_clearance = 0.2;
+    double fence_coverage = 0.5;
+    std::string jig_method = defaultJigMethodKey();
     bool   trace_dfs     = false;
     std::string overrides_path, vacuum_model, gripper_model;
 
@@ -805,6 +814,13 @@ int main(int argc, char* argv[])
         }
         else if (arg == "--max-splits" && i + 1 < argc) { max_splits = std::atoi(argv[++i]); }
         else if (arg == "--jig-clearance" && i + 1 < argc) { jig_clearance = std::atof(argv[++i]); }
+        else if (arg == "--fence-coverage" && i + 1 < argc) { fence_coverage = std::atof(argv[++i]); }
+        else if (arg == "--jig-method"    && i + 1 < argc) { jig_method    = argv[++i]; }
+        else if (arg == "--list-jig-methods") {
+            for (const auto& m : jigMethods())
+                std::cout << m.key << '\t' << m.label << '\t' << m.description << '\n';
+            return 0;
+        }
         else if (arg == "--trace-dfs") { trace_dfs = true; }
         else if (arg == "--grasp-overrides" && i + 1 < argc) { overrides_path = argv[++i]; }
         else if (arg == "--vacuum-model"    && i + 1 < argc) { vacuum_model  = argv[++i]; }
@@ -817,6 +833,14 @@ int main(int argc, char* argv[])
     }
 
     if (input_path.empty()) { print_usage(argv[0]); return 1; }
+
+    if (!findJigMethod(jig_method))
+    {
+        std::cerr << "ERROR: unknown --jig-method '" << jig_method << "'. Known methods:";
+        for (const auto& m : jigMethods()) std::cerr << ' ' << m.key;
+        std::cerr << "\n";
+        return 1;
+    }
 
     // Auto-load background models from config dir (if the file exists).
     // Entries from --background-model flags are appended after these.
@@ -862,6 +886,20 @@ int main(int argc, char* argv[])
     if (!output_dir.empty() && output_dir.back() != '/')
         output_dir += '/';
 
+    // The manifest lists every jig_*.stl in the output dir, so jigs left by an
+    // earlier run (another method, or parts since renamed) would be listed as if
+    // this run had made them.
+    if (generate_jigs)
+    {
+        for (auto const& entry : fs::directory_iterator(output_dir))
+        {
+            const std::string fname = entry.path().filename().string();
+            if (entry.is_regular_file() && fname.rfind("jig_", 0) == 0
+                && entry.path().extension() == ".stl")
+                fs::remove(entry.path());
+        }
+    }
+
     std::fprintf(stderr, "[arms-plan] input:      %s\n", input_path.c_str());
     std::fprintf(stderr, "[arms-plan] output:     %s\n", output_path.c_str());
     std::fprintf(stderr, "[arms-plan] output-dir: %s\n", output_dir.c_str());
@@ -881,6 +919,9 @@ int main(int argc, char* argv[])
         assembler.setGeneratePath(generate_path);
         assembler.setMaxSplits(max_splits);
         assembler.setCradleScalingDistance(static_cast<float>(jig_clearance));
+        assembler.setJigMethod(jig_method);
+        assembler.setFenceCoverage(fence_coverage);
+        std::fprintf(stderr, "[arms-plan] jig method: %s\n", jig_method.c_str());
         assembler.setTraceDfs(trace_dfs);
 
         // ---- hand-edited grasps ----
@@ -944,6 +985,8 @@ int main(int argc, char* argv[])
             commit, timestamp,
             target_assembly, initial, path,
             grasps, output_dir);
+        if (generate_jigs)
+            manifest["jig_method"] = jig_method;
 
         // ---- Background models ----
         // Load background STLs and embed as coloured GLBs.

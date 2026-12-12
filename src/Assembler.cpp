@@ -5,10 +5,7 @@
 #include "assembler/Assembly.hpp"
 
 #include "assembler/CradleGenerator.hpp"
-#include "assembler/AdvancedCradleGenerator.hpp"
-#include "assembler/TestCradleGenerator.hpp"
-#include "assembler/SparseCradleGenerator.hpp"
-#include "assembler/CradleGenerator.hpp"
+#include "assembler/JigMethods.hpp"
 
 #include "assembler/Part.hpp"
 
@@ -2038,7 +2035,11 @@ part to a bay in the parts bay and sets the transforms of the parts in the initi
 */
 void Assembler::generateNegatives()
 {
-    RCLCPP_INFO(logger(), "Generating external part jigs");
+    const JigMethod* method = findJigMethod(jig_method_);
+    if (!method)
+        throw std::runtime_error("Assembler: unknown jig method '" + jig_method_ + "'");
+    RCLCPP_INFO(logger(), "Generating external part jigs with method '%s' (%s)",
+                method->key.c_str(), method->label.c_str());
 
     // Move OCC shapes to their bay XY positions before generating jigs.
     // Then explicitly set z = JIG_HEIGHT/2 for every external part so all jig
@@ -2059,7 +2060,22 @@ void Assembler::generateNegatives()
 
         part->setCentroidPosition(gp_Pnt(transform.X(), transform.Y(), JIG_CENTER_Z));
 
-        CradleGenerator cradle_gen(part->getName(), *part->getShape(), cradle_scaling_distance_);
+        JigRequest req;
+        req.name         = part->getName();
+        req.shape        = *part->getShape();
+        req.clearance_mm = cradle_scaling_distance_;
+        req.fence_coverage = fence_coverage_;
+        req.bay_size     = BAY_SIZES[part->getBaySizeIndex()];
+        req.bay_index    = part->getBayIndex();
+        req.output_dir   = run_output_dir_;
+        if (part->getGraspTool() != Part::GraspTool::NONE)
+        {
+            const gp_Pnt c   = ShapeCentroid(*part->getShape());
+            const gp_Pnt off = part->getGraspOffset();
+            req.has_press_point = true;
+            req.press_x = c.X() + off.X();
+            req.press_y = c.Y() + off.Y();
+        }
 
         // A part picked with the gripper needs channels through the cradle wall
         // for its fingers.  The grasp is stored relative to the part centroid, so
@@ -2088,22 +2104,24 @@ void Assembler::generateNegatives()
             std::vector<TopoDS_Shape> slots;
             for (int side : {+1, -1})
                 slots.push_back(PPGGraspGenerator::jawSolid(cand, slot_cfg, side, sweep_top));
-            cradle_gen.setFingerSlots(slots);
+            req.finger_slots = slots;
+            if (!method->supports_finger_slots)
+                RCLCPP_WARN(logger(), "Jig method '%s' does not cut gripper finger slots; "
+                            "the jig for %s will have none", method->key.c_str(),
+                            part->getName().c_str());
 
             RCLCPP_INFO(logger(), "Jig for %s slotted for gripper at %.1f deg, opening %.2f mm",
                         part->getName().c_str(), g.rotation_ * 180.0 / M_PI, g.width_);
         }
 
-        RCLCPP_INFO(logger(), "Cradle for %s with %.2f mm hull clearance",
+        RCLCPP_INFO(logger(), "Jig for %s with %.2f mm clearance",
                     part->getName().c_str(), cradle_scaling_distance_);
 
-        float part_jig_z_offset = cradle_gen.createSimpleNegative(BAY_SIZES[part->getBaySizeIndex()], part->getBayIndex(), run_output_dir_);
+        const double part_z = method->build(req);
 
-        RCLCPP_INFO(logger(), "Jig z offset: %f", part_jig_z_offset);
+        RCLCPP_INFO(logger(), "Part %s sits at z=%.3f in its jig", part->getName().c_str(), part_z);
 
-        RCLCPP_INFO(logger(), "Setting part transform %f %f %f", transform.X(), transform.Y(), JIG_CENTER_Z + part_jig_z_offset);
-
-        initial_assembly_->setUnassembledPart(part, gp_Pnt(transform.X(), transform.Y(), JIG_CENTER_Z + part_jig_z_offset));
+        initial_assembly_->setUnassembledPart(part, gp_Pnt(transform.X(), transform.Y(), part_z));
 
     }
 }
